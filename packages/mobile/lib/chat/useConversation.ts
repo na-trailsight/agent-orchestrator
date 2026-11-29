@@ -41,6 +41,7 @@ import { subscribeConversationEvents } from "./conversationEvents";
 import { conversationPollIntervalFor } from "./conversationPoll";
 import { createAsyncValueCache } from "./asyncValueCache";
 import { createRefreshQueue } from "./refreshQueue";
+import { nextRefreshCost, REFRESH_INTERVAL_MS, refreshGapFor } from "./refreshPacing";
 import { conversationSaver, loadSavedConversation } from "./savedConversations";
 import { withAttachmentReferences } from "./messageAttachments";
 import { isEmptyTurnOptionCatalog, loadTurnOptionCatalog } from "./turnOptionsCatalog";
@@ -49,14 +50,8 @@ import { NOT_PAIRED_ACTION_COPY, RECONNECTING_ACTION_COPY } from "../connectionE
 import { excerptDraftText } from "./responseQuotes";
 import { clearPendingSend, needsAttachmentRecovery, pendingSendKey, readPendingSend, reservePendingSend } from "./pendingSend";
 
-/**
- * The most often a changing chat is re-read. The daemon reports a change
- * about every 100 ms while an agent writes; the first one is read at once and
- * the rest at this pace, so a steady reply shows a few times a second rather
- * than waiting for a pause that never comes (a debounce that restarted on
- * every change held a streaming reply back until it stopped).
- */
-export const REFRESH_INTERVAL_MS = 250;
+// The base pace lives with the pacing rule; tests read it from here.
+export { REFRESH_INTERVAL_MS };
 const conversationPageCache = createMobileConversationPageCache();
 const turnOptionsCache = createAsyncValueCache<string, TurnOptions>(16, 30_000);
 const skillsCache = createAsyncValueCache<string, ChatSkill[]>(16, 30_000);
@@ -202,6 +197,11 @@ export function useMobileConversation(
 	const turnOptionsInFlight = useRef<Promise<unknown> | undefined>(undefined);
 	const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const lastRefreshAt = useRef(0);
+	// What showing a read costs (render, commit and layout), which paces the
+	// reads after it (see refreshPacing). `shownFrom` is set when a read changed
+	// the pages and is cleared once the change is on screen.
+	const refreshCost = useRef(0);
+	const shownFrom = useRef<number | null>(null);
 	const refreshQueue = useRef(createRefreshQueue()).current;
 
 	const snapshot = useMemo(() => mergeConversationPages(pages), [pages]);
@@ -254,8 +254,10 @@ export function useMobileConversation(
 					? await getReviewerConversationPage(cfg, options.reviewId)
 					: await getConversationPage(cfg, sessionId);
 				if (!mounted.current || !isCurrent()) return;
+				const startedShowing = Date.now();
 				setPages((old) => {
 					const next = withLivePage(old, live);
+					if (next !== old) shownFrom.current = startedShowing;
 					cacheConversationPages(conversationPageCache, cacheKey, old, next);
 					// Also on the phone, for after the app is closed (see savedConversations).
 					if (next !== old) conversationSaver.schedule(cacheKey, next[0]);
@@ -275,11 +277,20 @@ export function useMobileConversation(
 		});
 	}, [cacheKey, cfg, options?.reviewId, refreshQueue, sessionId]);
 
+	// A read that changed the pages is on screen once this runs: what it took
+	// from the read's answer to here paces the reads after it.
+	useEffect(() => {
+		if (shownFrom.current === null) return;
+		refreshCost.current = nextRefreshCost(refreshCost.current, Date.now() - shownFrom.current);
+		shownFrom.current = null;
+	}, [pages]);
+
 	// The first change is read at once; changes after it at most every
-	// REFRESH_INTERVAL_MS. One timer covers every change made while it waits.
+	// REFRESH_INTERVAL_MS, or longer when showing a read costs a lot
+	// (refreshGapFor). One timer covers every change made while it waits.
 	const scheduleRefresh = useCallback(() => {
 		if (refreshTimer.current) return;
-		const wait = Math.max(0, lastRefreshAt.current + REFRESH_INTERVAL_MS - Date.now());
+		const wait = Math.max(0, lastRefreshAt.current + refreshGapFor(refreshCost.current) - Date.now());
 		refreshTimer.current = setTimeout(() => {
 			refreshTimer.current = null;
 			lastRefreshAt.current = Date.now();
