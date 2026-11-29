@@ -30,6 +30,7 @@ import {
 import { aoActionName, isFailedSpawn, mergeFailedSpawns, summarizeAOActions } from "./activity-action";
 import { activityCommandStep, activityToolStep, isExploratoryTool, type CommandStep } from "./activity-step";
 import { fileChangeFiles, type ConversationActivity } from "../../types/conversation";
+import { isCanvasActivity, summarizeCanvasRun } from "../../lib/mcp-tool";
 
 export function ActivityRun({
 	activities: recorded,
@@ -272,6 +273,7 @@ function activityGroupKey(activity: ConversationActivity): string {
 		return `command:${commandCategory(activity.detail?.command ?? activity.summary)}${parentSuffix}`;
 	}
 	if (activity.activityKind === "mcp_tool") {
+		if (isCanvasActivity(activity)) return `mcp_tool:canvas${parentSuffix}`;
 		return `mcp_tool:${activityToolStep(activity)?.icon ?? "other"}${parentSuffix}`;
 	}
 	if (activity.activityKind === "ao_action") {
@@ -370,6 +372,8 @@ function summarizeSubgroup(activities: ConversationActivity[]): string {
 		return `Changed ${files} ${files === 1 ? "file" : "files"}`;
 	}
 	if (first.activityKind === "mcp_tool") {
+		const canvas = summarizeCanvasRun(activities);
+		if (canvas) return canvas;
 		const verb = activities.every(isExploratoryTool) ? "Explored" : "Used";
 		return `${verb} ${activities.length} ${activities.length === 1 ? "tool call" : "tool calls"}`;
 	}
@@ -539,6 +543,8 @@ function nodeRunning(node: ActivityNode): boolean {
 }
 
 function summarize(activities: ConversationActivity[]): string {
+	const canvas = summarizeCanvasRun(activities);
+	if (canvas) return canvas;
 	let toolCalls = 0;
 	let aoActions = 0;
 	let changedFiles = 0;
